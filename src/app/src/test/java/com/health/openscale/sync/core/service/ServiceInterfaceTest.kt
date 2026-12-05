@@ -411,6 +411,18 @@ class ServiceInterfaceTest {
     }
 
     @Test
+    fun inbound_insertNamesTheBackendAsSource() = runTest {
+        val b = inboundBackend(m(1, 1000))
+        b.inboundReadings += InboundMeasurement(timeMs = 1000, weightKg = 80f, fatPct = 21f)  // known
+        b.inboundReadings += InboundMeasurement(timeMs = 5000, weightKg = 81f)                // new
+
+        b.runInbound(1)
+
+        // Only the new reading is created in openScale, so only it carries the backend as source.
+        assertEquals(listOf<String?>(b.viewModel().getName()), openScale.insertSources)
+    }
+
+    @Test
     fun inbound_doesNotCountAnUpdateThatChangedNothing() = runTest {
         val b = inboundBackend(m(1, 1000))
         openScale.updateChangesNothing += 1000L

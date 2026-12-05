@@ -251,15 +251,21 @@ open class OpenScaleDataProvider(
      * this can never overwrite an existing measurement — and it reports back nothing either way (the
      * provider returns a null Uri on success and on conflict alike), which is why the caller decides
      * insert vs. [updateMeasurement] by comparing timestamps itself.
+     *
+     * [source] names the backend the reading came from; openScale (API v4+) records it as the
+     * measurement's origin next to this app's package, older versions ignore the column.
      */
     open fun insertMeasurement(
         userId: Int, dateMs: Long, weightKg: Float,
-        fat: Float? = null, water: Float? = null, muscle: Float? = null, valuesJson: String? = null
+        fat: Float? = null, water: Float? = null, muscle: Float? = null, valuesJson: String? = null,
+        source: String? = null
     ): Boolean =
         runCatching {
             context.contentResolver.insert(
                 measurementUri(userId),
-                measurementValues(dateMs, weightKg, fat, water, muscle, valuesJson)
+                measurementValues(dateMs, weightKg, fat, water, muscle, valuesJson).apply {
+                    source?.let { put("source", it) }
+                }
             )
             true
         }.getOrElse { Timber.e(it, "inbound insert failed"); false }

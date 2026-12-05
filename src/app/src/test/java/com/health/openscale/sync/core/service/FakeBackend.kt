@@ -53,6 +53,9 @@ class FakeDataProvider(
     /** Inbound writes, in order: "insert@<time>/u<user>" / "update@<time>/u<user>". */
     val inboundWrites = mutableListOf<String>()
 
+    /** The `source` each inbound insert named, in order. */
+    val insertSources = mutableListOf<String?>()
+
     /** Timestamps whose update openScale reports as "nothing actually changed" (0 rows). */
     val updateChangesNothing = mutableSetOf<Long>()
 
@@ -75,9 +78,10 @@ class FakeDataProvider(
     // null Uri either way), which is exactly why runInbound verifies its inserts by re-reading.
     override fun insertMeasurement(
         userId: Int, dateMs: Long, weightKg: Float,
-        fat: Float?, water: Float?, muscle: Float?, valuesJson: String?
+        fat: Float?, water: Float?, muscle: Float?, valuesJson: String?, source: String?
     ): Boolean {
         inboundWrites += "insert@$dateMs/u$userId"
+        insertSources += source
         if (dateMs in insertRejects) return true
         val id = (measurements.keys.maxOrNull() ?: 0) + 1
         measurements[id] = OpenScaleMeasurement.fromValues(

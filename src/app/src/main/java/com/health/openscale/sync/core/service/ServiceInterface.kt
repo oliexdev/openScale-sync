@@ -607,7 +607,8 @@ abstract class ServiceInterface (
                     ) updated++
                 } else {
                     if (openScaleDataService.insertMeasurement(
-                            target, m.timeMs, m.weightKg, m.fatPct, m.waterPct, m.musclePct, m.valuesJson)
+                            target, m.timeMs, m.weightKg, m.fatPct, m.waterPct, m.musclePct, m.valuesJson,
+                            source = viewModel().getName())
                     ) attempted.getOrPut(target) { mutableListOf() } += m.timeMs
                 }
             }
