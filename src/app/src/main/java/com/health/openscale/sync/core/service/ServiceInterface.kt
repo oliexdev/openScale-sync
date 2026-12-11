@@ -28,6 +28,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.net.InetAddress
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.net.URI
 import androidx.core.content.edit
 import android.content.Context
@@ -292,10 +293,13 @@ abstract class ServiceInterface (
         }
         // Read after the import, so what it just added goes out to this backend as well. Multi-user
         // backends sync all users; single-user backends only their selected user.
+        val selectedUserId = viewModel().selectedUserId.value
         val measurements = try {
-            val allUsers = openScaleDataService.getUsers()
-            val users = if (isMultiUser) allUsers else allUsers.filter { it.id == viewModel().selectedUserId.value }
-            users.flatMap { openScaleDataService.getMeasurements(it) }
+            withContext(Dispatchers.IO) {   // blocking openScale reads, the whole history
+                val allUsers = openScaleDataService.getUsers()
+                val users = if (isMultiUser) allUsers else allUsers.filter { it.id == selectedUserId }
+                users.flatMap { openScaleDataService.getMeasurements(it) }
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -338,13 +342,32 @@ abstract class ServiceInterface (
     private val ledgerMapType = object : TypeToken<MutableMap<Int, LedgerEntry>>() {}.type
     private val ledgerLock: Any get() = ledgerLocks.getOrPut(viewModel().getName()) { Any() }
 
+    // The parsed ledger, reused for as long as the stored JSON is the very string it came from.
+    // SharedPreferences hands back the instance it holds, so an unchanged ledger is recognised in
+    // O(1), while any write — this instance's, another instance's for the same backend (activity,
+    // service and worker each build their own), or one straight to the preferences — puts a new
+    // string there and forces a re-parse. Parsing the whole ledger for every single lookup was
+    // quadratic over a reconcile or a queue drain. Only touched under [ledgerLock].
+    private var ledgerCacheJson: String? = null
+    private var ledgerCache: MutableMap<Int, LedgerEntry> = HashMap()
+
     private fun ledgerLoad(): MutableMap<Int, LedgerEntry> {
-        val json = ledgerPrefs.getString("ledger", null) ?: return mutableMapOf()
-        return runCatching { retryGson.fromJson<MutableMap<Int, LedgerEntry>>(json, ledgerMapType) ?: mutableMapOf() }
-            .getOrElse { mutableMapOf() }
+        val json = ledgerPrefs.getString("ledger", null)
+        if (json != null && json === ledgerCacheJson) return ledgerCache
+        val map: MutableMap<Int, LedgerEntry> = if (json == null) HashMap() else
+            runCatching { retryGson.fromJson<MutableMap<Int, LedgerEntry>>(json, ledgerMapType) ?: HashMap() }
+                .getOrElse { HashMap() }
+        ledgerCacheJson = json
+        ledgerCache = map
+        return map
     }
-    private fun ledgerStore(map: Map<Int, LedgerEntry>) =
-        ledgerPrefs.edit { putString("ledger", retryGson.toJson(map)) }
+    private fun ledgerStore(map: Map<Int, LedgerEntry>) {
+        val json = retryGson.toJson(map)
+        ledgerPrefs.edit { putString("ledger", json) }
+        ledgerCacheJson = json
+        // Callers mutate what ledgerLoad() returns, so the cache has to stay a mutable map of its own.
+        ledgerCache = if (map is HashMap<Int, LedgerEntry>) map else HashMap(map)
+    }
 
     // All mutations are atomic read-modify-write under ledgerLock so the live real-time path and a
     // concurrent reconcile/worker never clobber each other.
@@ -355,6 +378,16 @@ abstract class ServiceInterface (
     /** Record a successful insert/update: id → fingerprint + time + user. */
     private fun ledgerRecord(id: Int, m: OpenScaleMeasurement) = synchronized(ledgerLock) {
         val l = ledgerLoad(); l[id] = LedgerEntry(contentHash(m), m.date.time, m.userId); ledgerStore(l)
+    }
+    /** [ledgerRecord] for a whole batch in one read-modify-write: per item it re-parses and
+     *  rewrites the entire ledger, which on a full sync of a long history is quadratic. */
+    private fun ledgerRecordAll(ms: List<OpenScaleMeasurement>) {
+        if (ms.isEmpty()) return
+        synchronized(ledgerLock) {
+            val l = ledgerLoad()
+            ms.forEach { l[it.id] = LedgerEntry(contentHash(it), it.date.time, it.userId) }
+            ledgerStore(l)
+        }
     }
     /** Forget an exported measurement by its stable id. */
     private fun ledgerForget(id: Int) = synchronized(ledgerLock) {
@@ -474,7 +507,7 @@ abstract class ServiceInterface (
             // openScale heals them on the next run) and no retry queue entry (they'd never succeed).
             val skippedIds = res.skipped.mapTo(HashSet()) { it.id }
             val outstanding = batch.filterNot { it.id in appliedIds || it.id in skippedIds }
-            batch.filter { it.id in appliedIds }.forEach { ledgerRecord(it.id, it) }
+            ledgerRecordAll(batch.filter { it.id in appliedIds })
             outstanding.groupBy { it.userId }.forEach { (userId, ms) ->
                 dirtyMark(ms.mapTo(HashSet()) { it.id }, userId)
             }
@@ -590,47 +623,55 @@ abstract class ServiceInterface (
             }
             if (items.isEmpty()) return SyncResult.Success(InboundStats())
 
-            // One read per affected user, reused for every reading of that user.
-            val known = HashMap<Int, Set<Long>>()
-            fun timestampsOf(target: Int): Set<Long> = known.getOrPut(target) {
-                openScaleDataService.getMeasurements(OpenScaleUser(target, ""))
-                    .mapTo(HashSet()) { it.date.time }
-            }
-
-            var updated = 0
-            val attempted = HashMap<Int, MutableList<Long>>()
-            for (m in items) {
-                val target = m.userId ?: userId
-                if (m.timeMs in timestampsOf(target)) {
-                    if (openScaleDataService.updateMeasurement(
-                            target, m.timeMs, m.weightKg, m.fatPct, m.waterPct, m.musclePct, m.valuesJson)
-                    ) updated++
-                } else {
-                    if (openScaleDataService.insertMeasurement(
-                            target, m.timeMs, m.weightKg, m.fatPct, m.waterPct, m.musclePct, m.valuesJson,
-                            source = viewModel().getName())
-                    ) attempted.getOrPut(target) { mutableListOf() } += m.timeMs
-                }
-            }
-
-            // Confirm the inserts against openScale instead of trusting "the call did not throw" —
-            // and, where unchanged imports stay home, fingerprint what openScale now holds for them.
-            var imported = 0
-            val readBack = if (exportsUnchangedImports) attempted.keys else items.mapTo(HashSet()) { it.userId ?: userId }
-            for (target in readBack) {
-                val now = openScaleDataService.getMeasurements(OpenScaleUser(target, "")).associateBy { it.date.time }
-                imported += attempted[target].orEmpty().count { it in now }
-                if (!exportsUnchangedImports) originPrefs.edit {
-                    items.filter { (it.userId ?: userId) == target }.forEach { r ->
-                        now[r.timeMs]?.let { putLong(originKey(target, r.timeMs), fingerprint(it)) }
-                    }
-                }
-            }
-
-            SyncResult.Success(InboundStats(imported, updated))
+            // Every openScale call below is a blocking binder round trip, one per reading on a first
+            // import of the whole history — off the main thread, or the run is an ANR. Only openScale
+            // and preferences are touched in here, nothing that has to stay on the caller's thread.
+            withContext(Dispatchers.IO) { writeInbound(userId, items) }
         } catch (e: Exception) {
             SyncResult.Failure(SyncResult.ErrorType.UNKNOWN_ERROR, null, e)
         }
+    }
+
+    /** The openScale side of [runInbound]: write [items] and verify what actually landed. */
+    private fun writeInbound(userId: Int, items: List<InboundMeasurement>): SyncResult<InboundStats> {
+        // One read per affected user, reused for every reading of that user.
+        val known = HashMap<Int, Set<Long>>()
+        fun timestampsOf(target: Int): Set<Long> = known.getOrPut(target) {
+            openScaleDataService.getMeasurements(OpenScaleUser(target, ""))
+                .mapTo(HashSet()) { it.date.time }
+        }
+
+        var updated = 0
+        val attempted = HashMap<Int, MutableList<Long>>()
+        for (m in items) {
+            val target = m.userId ?: userId
+            if (m.timeMs in timestampsOf(target)) {
+                if (openScaleDataService.updateMeasurement(
+                        target, m.timeMs, m.weightKg, m.fatPct, m.waterPct, m.musclePct, m.valuesJson)
+                ) updated++
+            } else {
+                if (openScaleDataService.insertMeasurement(
+                        target, m.timeMs, m.weightKg, m.fatPct, m.waterPct, m.musclePct, m.valuesJson,
+                        source = viewModel().getName())
+                ) attempted.getOrPut(target) { mutableListOf() } += m.timeMs
+            }
+        }
+
+        // Confirm the inserts against openScale instead of trusting "the call did not throw" —
+        // and, where unchanged imports stay home, fingerprint what openScale now holds for them.
+        var imported = 0
+        val readBack = if (exportsUnchangedImports) attempted.keys else items.mapTo(HashSet()) { it.userId ?: userId }
+        for (target in readBack) {
+            val now = openScaleDataService.getMeasurements(OpenScaleUser(target, "")).associateBy { it.date.time }
+            imported += attempted[target].orEmpty().count { it in now }
+            if (!exportsUnchangedImports) originPrefs.edit {
+                items.filter { (it.userId ?: userId) == target }.forEach { r ->
+                    now[r.timeMs]?.let { putLong(originKey(target, r.timeMs), fingerprint(it)) }
+                }
+            }
+        }
+
+        return SyncResult.Success(InboundStats(imported, updated))
     }
 
     // Raw single-item primitives implemented by concrete backends: just the guard + wire call,
@@ -671,9 +712,24 @@ abstract class ServiceInterface (
     // Lifecycle: connect to the backend, then replay any backlog queued by a previous run.
     suspend fun init() {
         needsLocalNetwork()   // no prompt from here — only so a resulting failure is explained
-        connect()
+        // A backend that throws while connecting — a malformed server URL rejected by OkHttp, say —
+        // is a connection error for its own banner, never a crash: init() runs straight from the
+        // activity's coroutines and from the settings switch, with nothing above to catch it.
+        try {
+            connect()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Timber.e(e, "%s.connect() threw", viewModel().getName())
+            viewModel().setConnectAvailable(false)
+            setErrorMessage(SyncResult.Failure(SyncResult.ErrorType.UNKNOWN_ERROR, null, e))
+            return
+        }
         drainQueue()
     }
+
+    /** Whether [origin] is an http(s) URL OkHttp accepts — Retrofit throws on anything else. */
+    protected fun isValidServerUrl(origin: String): Boolean = origin.trim().toHttpUrlOrNull() != null
 
     /**
      * Release what [connect] holds open. Called by the short-lived drivers ([SyncService],
@@ -785,11 +841,14 @@ abstract class ServiceInterface (
         // read, and only when something is actually outstanding — an empty set costs nothing.
         val affectedUsers = dirty.values.toSet()
         val live = runCatching {
-            openScaleDataService.getUsers()
-                .filter { it.id in affectedUsers }
-                .flatMap { openScaleDataService.getMeasurements(it) }
-                .associateBy { it.id }
+            withContext(Dispatchers.IO) {
+                openScaleDataService.getUsers()
+                    .filter { it.id in affectedUsers }
+                    .flatMap { openScaleDataService.getMeasurements(it) }
+                    .associateBy { it.id }
+            }
         }.getOrElse {
+            if (it is CancellationException) throw it
             Timber.w(it, "%s: cannot read openScale -> keeping the outstanding set", viewModel().getName())
             return
         }
@@ -923,7 +982,7 @@ abstract class ServiceInterface (
      * is redundant but harmless; keeping the old state would corrupt the receiver.
      */
     fun resetSyncState() {
-        ledgerStore(emptyMap())
+        synchronized(ledgerLock) { ledgerStore(emptyMap()) }
         dirtyStore(emptyMap())
         synchronized(ledgerLock) { originPrefs.edit { clear() } }   // keyed by that install's user ids
         viewModel().setSelectedUserId(-1)   // user ids belong to that install too

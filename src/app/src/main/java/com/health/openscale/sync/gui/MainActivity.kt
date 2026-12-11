@@ -17,6 +17,7 @@
  */
 package com.health.openscale.sync.gui
 
+import androidx.compose.runtime.produceState
 import androidx.core.content.edit
 import android.content.Intent
 import android.content.SharedPreferences
@@ -124,6 +125,7 @@ import com.health.openscale.sync.gui.theme.OpenScaleSyncTheme
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import timber.log.Timber
 import timber.log.Timber.DebugTree
 import timber.log.Timber.Forest.plant
@@ -150,8 +152,6 @@ class MainActivity : AppCompatActivity() {
         currentTitle.value = getString(R.string.title_overview)
         val sharedPreferences: SharedPreferences = getSharedPreferences(OpenScaleViewModel.SETTINGS_FILE, MODE_PRIVATE)
 
-        resolveOpenScaleVariant(sharedPreferences)
-
         LogManager.init(this, sharedPreferences)
 
         openScaleDataService = OpenScaleDataProvider(this, sharedPreferences)
@@ -165,7 +165,6 @@ class MainActivity : AppCompatActivity() {
         }
 
         openScaleService.registerActivityResultLauncher(this)
-        openScaleService.refreshVariants()
 
         lifecycleScope.launch {
             openScaleService.init()
@@ -178,6 +177,8 @@ class MainActivity : AppCompatActivity() {
         }
 
             lifecycleScope.launch {
+            // Before any backend touches openScale: which variant to read from is decided here.
+            rescanOpenScale(sharedPreferences)
             for (syncService in syncServiceList) {
                 syncService.openScaleService = openScaleService
                 syncService.openScaleDataService = openScaleDataService
@@ -242,11 +243,16 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         // openScale can be installed, updated or uninstalled while this app sits in the background —
         // most obviously right after the user tapped "Get openScale".
+        // The first resume follows onCreate, which already started the scan.
+        if (firstResume) {
+            firstResume = false
+            return
+        }
         val sharedPreferences = getSharedPreferences(OpenScaleViewModel.SETTINGS_FILE, MODE_PRIVATE)
-        resolveOpenScaleVariant(sharedPreferences)
-        openScaleService.refreshVariants()
-        openScaleService.checkPermissionGranted()
+        lifecycleScope.launch { rescanOpenScale(sharedPreferences) }
     }
+
+    private var firstResume = true
 
     override fun onDestroy() {
         super.onDestroy()
@@ -263,8 +269,13 @@ class MainActivity : AppCompatActivity() {
      * decides the outcome for as long as that variant is still installed, so a pick survives
      * restarts while an uninstall (or a first-ever install) is picked up on its own.
      */
-    private fun resolveOpenScaleVariant(sharedPreferences: SharedPreferences) {
-        val installed = OpenScaleProvider.installedVariants(this, sharedPreferences)
+    private suspend fun rescanOpenScale(sharedPreferences: SharedPreferences) {
+        // Off the main thread: every installed variant is queried through its ContentProvider, and
+        // a variant that is not running is cold-started by the system first — seconds on a slow
+        // device, which on the main thread was an ANR on every app start and resume.
+        val installed = withContext(Dispatchers.IO) {
+            OpenScaleProvider.installedVariants(this@MainActivity, sharedPreferences)
+        }
         val stored = sharedPreferences.getString(OpenScaleViewModel.PACKAGE_NAME, null)
         val resolved = OpenScaleProvider.resolveVariant(installed, stored)
 
@@ -274,6 +285,9 @@ class MainActivity : AppCompatActivity() {
         sharedPreferences.edit {
             putString(OpenScaleViewModel.PACKAGE_NAME, resolved ?: "null")
         }
+        openScaleService.setVariants(installed)
+        // The grant is named after the variant, so it can only be checked once that is settled.
+        openScaleService.checkPermissionGranted()
     }
 
 
@@ -449,7 +463,9 @@ class MainActivity : AppCompatActivity() {
     fun VersionWarningBanner() {
         val unsupported = remember { mutableStateOf(false) }
         LaunchedEffect(Unit) {
-            unsupported.value = runCatching { openScaleDataService.isVersionTooOld() }.getOrDefault(false)
+            unsupported.value = withContext(Dispatchers.IO) {
+                runCatching { openScaleDataService.isVersionTooOld() }.getOrDefault(false)
+            }
         }
         if (unsupported.value) {
             Card(
@@ -606,12 +622,14 @@ class MainActivity : AppCompatActivity() {
                     // selected user) — hidden while off. The single-user name needs the openScale provider
                     // (READ_WRITE_DATA), so resolve it guarded/memoized: a missing permission yields null.
                     val allUsersLabel = stringResource(R.string.sync_scope_all_users)
-                    val resolvedUser = remember(canOpen, vm.selectedUserId.value) {
-                        if (!canOpen) null
-                        else runCatching {
-                            openScaleDataService.getUsers()
-                                .firstOrNull { it.id == vm.selectedUserId.value }?.username
-                        }.getOrNull()
+                    val selectedUserId = vm.selectedUserId.value
+                    val resolvedUser by produceState<String?>(null, canOpen, selectedUserId) {
+                        value = if (!canOpen) null
+                        else withContext(Dispatchers.IO) {
+                            runCatching {
+                                openScaleDataService.getUsers().firstOrNull { it.id == selectedUserId }?.username
+                            }.getOrNull()
+                        }
                     }
                     val scope = when {
                         !enabled -> null
@@ -644,8 +662,11 @@ class MainActivity : AppCompatActivity() {
                     lifecycleScope.launch {
                         // Multi-user backends sync all users; single-user backends only their selected user.
                         var allMeasurements = runCatching {
-                            openScaleDataService.getUsers().flatMap { openScaleDataService.getMeasurements(it) }
+                            withContext(Dispatchers.IO) {
+                                openScaleDataService.getUsers().flatMap { openScaleDataService.getMeasurements(it) }
+                            }
                         }.getOrElse { e ->
+                            if (e is CancellationException) throw e
                             Timber.e(e, "global sync: cannot read openScale -> aborting")
                             running = false
                             showMessage(getString(R.string.sync_service_openscale_unavailable))
@@ -674,8 +695,10 @@ class MainActivity : AppCompatActivity() {
                         // A failed re-read keeps the older list: it only lacks the new measurements,
                         // none of which a ledger knows yet, so reconcile cannot take them as deleted.
                         if (stats.imported.total > 0) allMeasurements = runCatching {
-                            openScaleDataService.getUsers().flatMap { openScaleDataService.getMeasurements(it) }
-                        }.getOrDefault(allMeasurements)
+                            withContext(Dispatchers.IO) {
+                                openScaleDataService.getUsers().flatMap { openScaleDataService.getMeasurements(it) }
+                            }
+                        }.getOrElse { e -> if (e is CancellationException) throw e; allMeasurements }
                         // Phase 2, outbound: reconcile (not just push) — heals missed inserts/updates
                         // AND deletes via the ledger. A backend whose import failed is left for the
                         // next run rather than exported to half-synced.

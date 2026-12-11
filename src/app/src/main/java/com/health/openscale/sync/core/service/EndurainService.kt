@@ -17,6 +17,10 @@
  */
 package com.health.openscale.sync.core.service
 
+import com.health.openscale.sync.core.datatypes.OpenScaleUser
+import androidx.compose.runtime.produceState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.activity.ComponentActivity
@@ -82,6 +86,12 @@ class EndurainService(
         if (server.isEmpty()) {
             viewModel.setConnectAvailable(false)
             viewModel.setAllPermissionsGranted(false)
+            return
+        }
+        if (!isValidServerUrl(server)) {
+            viewModel.setConnectAvailable(false)
+            viewModel.setAllPermissionsGranted(false)
+            setErrorMessage(context.getString(R.string.server_url_invalid))
             return
         }
 
@@ -153,8 +163,11 @@ class EndurainService(
             }
         ) {
             // Single-user backend: pick which openScale user this destination receives.
-            val osUsers = remember {
-                runCatching { openScaleDataService.getUsers() }.getOrDefault(emptyList())
+            // Loaded off the main thread: a provider query can wait on openScale's cold start.
+            val osUsers by produceState(emptyList<OpenScaleUser>()) {
+                value = withContext(Dispatchers.IO) {
+                    runCatching { openScaleDataService.getUsers() }.getOrDefault(emptyList())
+                }
             }
             UserScopeSection(
                 isMultiUser = isMultiUser,
@@ -238,6 +251,10 @@ class EndurainService(
                         enabled = enabled && !busy,
                         modifier = Modifier.fillMaxWidth(),
                         onClick = {
+                            if (!isValidServerUrl(viewModel.endurainServer.value.orEmpty())) {
+                                showMessage(context.getString(R.string.server_url_invalid))
+                                return@Button
+                            }
                             busy = true
                             activity.lifecycleScope.launch {
                                 val sync = buildSync()
@@ -261,6 +278,10 @@ class EndurainService(
                         enabled = enabled && !busy,
                         modifier = Modifier.fillMaxWidth(),
                         onClick = {
+                            if (!isValidServerUrl(viewModel.endurainServer.value.orEmpty())) {
+                                showMessage(context.getString(R.string.server_url_invalid))
+                                return@Button
+                            }
                             busy = true
                             activity.lifecycleScope.launch {
                                 val sync = buildSync()

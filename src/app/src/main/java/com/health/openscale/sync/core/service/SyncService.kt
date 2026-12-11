@@ -1,5 +1,7 @@
 package com.health.openscale.sync.core.service
 
+import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.withContext
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -132,7 +134,7 @@ class SyncService : Service() {
         // Version gate: this sync app requires a minimum openScale ContentProvider API version
         // (hard gate, no legacy fallbacks). If the installed openScale is too old, flag it for the
         // UI ("please update openScale") and drop the event instead of mis-handling old-format data.
-        val apiVersion = runCatching { dataProvider.getApiVersion() }.getOrNull()
+        val apiVersion = withContext(Dispatchers.IO) { runCatching { dataProvider.getApiVersion() }.getOrNull() }
         if (apiVersion != null && apiVersion < OpenScaleDataProvider.MIN_API_VERSION) {
             prefs.edit { putBoolean(OpenScaleViewModel.OPENSCALE_VERSION_UNSUPPORTED, true) }
             Timber.w("openScale apiVersion=%d < required %d -> blocking sync (user must update openScale)",
@@ -142,9 +144,9 @@ class SyncService : Service() {
         prefs.edit { putBoolean(OpenScaleViewModel.OPENSCALE_VERSION_UNSUPPORTED, false) }
 
         // Resolve userId -> username once for this op (used for multi-user labelling on the wire).
-        val userMap: Map<Int, String> = runCatching {
-            dataProvider.getUsers().associate { it.id to it.username }
-        }.getOrElse { emptyMap() }
+        val userMap: Map<Int, String> = withContext(Dispatchers.IO) {
+            runCatching { dataProvider.getUsers().associate { it.id to it.username } }.getOrElse { emptyMap() }
+        }
 
         // Several openScale variants can be installed side by side, and this service is exported to
         // all of them. Measurement ids only mean something within one install, so an op from the
@@ -295,8 +297,11 @@ class SyncService : Service() {
                         }
                         launch {
                             val allMeasurements = runCatching {
-                                dataProvider.getUsers().flatMap { dataProvider.getMeasurements(it) }
+                                withContext(Dispatchers.IO) {
+                                    dataProvider.getUsers().flatMap { dataProvider.getMeasurements(it) }
+                                }
                             }.getOrElse { e ->
+                                if (e is CancellationException) throw e
                                 Timber.e(e, "%s: cannot read openScale -> skipping reconcile", name)
                                 return@launch
                             }

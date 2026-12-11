@@ -111,7 +111,7 @@ class OpenScaleProvider (
 
     /**
      * The installed openScale variants, as Compose state. Scanning them costs a PackageManager
-     * lookup plus a provider query per candidate, so it happens on [refreshVariants] — not on every
+     * lookup plus a provider query per candidate, so it happens on a rescan ([setVariants]) — not on every
      * recomposition — and the UI just reads the result.
      */
     private val _variants = mutableStateOf<List<OpenScaleVariant>>(emptyList())
@@ -121,9 +121,9 @@ class OpenScaleProvider (
      * openScale can be installed, updated or removed while this app sits in the background, and a
      * stale list would either hide a fresh install or offer one that is gone.
      */
-    fun refreshVariants() {
-        _variants.value = installedVariants(context, sharedPreferences)
-        viewModel.setConnectAvailable(_variants.value.isNotEmpty())
+    fun setVariants(variants: List<OpenScaleVariant>) {
+        _variants.value = variants
+        viewModel.setConnectAvailable(variants.isNotEmpty())
     }
 
     companion object {

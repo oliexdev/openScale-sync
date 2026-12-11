@@ -17,6 +17,9 @@
  */
 package com.health.openscale.sync.core.service
 
+import androidx.compose.runtime.produceState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.activity.ComponentActivity
@@ -91,6 +94,12 @@ class SparkyFitnessService(
             setErrorMessage(context.getString(R.string.sparkyfitness_not_configured))
             return
         }
+        if (!isValidServerUrl(viewModel.server.value.orEmpty())) {
+            viewModel.setConnectAvailable(false)
+            viewModel.setAllPermissionsGranted(false)
+            setErrorMessage(context.getString(R.string.server_url_invalid))
+            return
+        }
 
         when (val res = buildSync().testConnection()) {
             is SyncResult.Success -> {
@@ -129,9 +138,10 @@ class SparkyFitnessService(
      * rewrites the day instead of emptying it. If openScale cannot be read, this falls back to a
      * plain delete, as before.
      */
-    private fun remainingOnDay(userId: Int, date: Date): OpenScaleMeasurement? =
+    private suspend fun remainingOnDay(userId: Int, date: Date): OpenScaleMeasurement? =
         runCatching {
-            SparkyFitnessSync.latestOnSameDay(openScaleDataService.getMeasurements(OpenScaleUser(userId, "")), date)
+            val all = withContext(Dispatchers.IO) { openScaleDataService.getMeasurements(OpenScaleUser(userId, "")) }
+            SparkyFitnessSync.latestOnSameDay(all, date)
         }.onFailure { Timber.w(it, "SparkyFitness: cannot read openScale for the day of %s -> plain delete", date) }
             .getOrNull()
 
@@ -154,8 +164,11 @@ class SparkyFitnessService(
             }
         ) {
             // Single-user backend: pick which openScale user this destination receives.
-            val osUsers = remember {
-                runCatching { openScaleDataService.getUsers() }.getOrDefault(emptyList())
+            // Loaded off the main thread: a provider query can wait on openScale's cold start.
+            val osUsers by produceState(emptyList<OpenScaleUser>()) {
+                value = withContext(Dispatchers.IO) {
+                    runCatching { openScaleDataService.getUsers() }.getOrDefault(emptyList())
+                }
             }
             UserScopeSection(
                 isMultiUser = isMultiUser,

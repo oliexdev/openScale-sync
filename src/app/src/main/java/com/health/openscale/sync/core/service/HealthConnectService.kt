@@ -17,6 +17,10 @@
  */
 package com.health.openscale.sync.core.service
 
+import com.health.openscale.sync.core.datatypes.OpenScaleUser
+import androidx.compose.runtime.produceState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.core.net.toUri
 import android.content.Context
 import android.content.Intent
@@ -358,8 +362,11 @@ class HealthConnectService(
             }
         ) {
             // Single-user backend: pick which openScale user this destination receives.
-            val osUsers = remember {
-                runCatching { openScaleDataService.getUsers() }.getOrDefault(emptyList())
+            // Loaded off the main thread: a provider query can wait on openScale's cold start.
+            val osUsers by produceState(emptyList<OpenScaleUser>()) {
+                value = withContext(Dispatchers.IO) {
+                    runCatching { openScaleDataService.getUsers() }.getOrDefault(emptyList())
+                }
             }
             UserScopeSection(
                 isMultiUser = isMultiUser,

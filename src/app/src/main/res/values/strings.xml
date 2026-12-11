@@ -147,6 +147,7 @@
 
     <string name="sparkyfitness_successful_connected_text">Successfully connected to SparkyFitness</string>
     <string name="sparkyfitness_not_configured">Please enter the server URL and an API key</string>
+    <string name="server_url_invalid">Invalid server URL. It has to start with http:// or https://</string>
     <string name="sparkyfitness_server_name_title">Server URL</string>
     <string name="sparkyfitness_server_name_hint">e.g. https://sparky.example.com</string>
     <string name="sparkyfitness_api_key_title">API key (not read-only)</string>
