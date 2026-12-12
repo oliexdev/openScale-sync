@@ -1,0 +1,6 @@
+- Edited or deleted imports stay that way in openScale instead of coming back on the next sync.
+- Imported measurements show which service they came from (newer openScale).
+- Health Connect: a value cleared in openScale is also removed there.
+- Health Connect: BMR is written with the correct unit.
+- Endurain and SparkyFitness keep the day's latest measurement, also after a delete.
+- Fixed freezes during sync and app start, and a crash on server URLs without http(s)://.
