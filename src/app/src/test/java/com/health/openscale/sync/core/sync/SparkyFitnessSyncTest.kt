@@ -20,6 +20,7 @@ package com.health.openscale.sync.core.sync
 import com.google.gson.JsonParser
 import com.health.openscale.sync.core.datatypes.OpenScaleMeasurement
 import com.health.openscale.sync.core.datatypes.OpenScaleMeasurementValue
+import com.health.openscale.sync.core.service.ServiceInterface
 import com.health.openscale.sync.core.service.SyncResult
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -353,9 +354,9 @@ class SparkyFitnessSyncTest {
         val noWeight = at(9, weight = 0f)
         val otherDay = at(8, day = 16)
 
-        assertEquals(late, SparkyFitnessSync.latestOnSameDay(listOf(early, deleted, late, noWeight, otherDay), deleted.date))
-        assertEquals(early, SparkyFitnessSync.latestOnSameDay(listOf(early, deleted), deleted.date))
-        assertNull(SparkyFitnessSync.latestOnSameDay(listOf(deleted, noWeight, otherDay), deleted.date))
+        assertEquals(late, ServiceInterface.latestOnSameDay(listOf(early, deleted, late, noWeight, otherDay), deleted.date))
+        assertEquals(early, ServiceInterface.latestOnSameDay(listOf(early, deleted), deleted.date))
+        assertNull(ServiceInterface.latestOnSameDay(listOf(deleted, noWeight, otherDay), deleted.date))
     }
 
     @Test

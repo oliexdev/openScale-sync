@@ -53,6 +53,9 @@ class FakeDataProvider(
     /** Inbound writes, in order: "insert@<time>/u<user>" / "update@<time>/u<user>". */
     val inboundWrites = mutableListOf<String>()
 
+    /** The calling package openScale records next to an inbound insert's `source`. */
+    private val callingPackage = context.packageName
+
     /** The `source` each inbound insert named, in order. */
     val insertSources = mutableListOf<String?>()
 
@@ -85,7 +88,8 @@ class FakeDataProvider(
         if (dateMs in insertRejects) return true
         val id = (measurements.keys.maxOrNull() ?: 0) + 1
         measurements[id] = OpenScaleMeasurement.fromValues(
-            id, userId, Date(dateMs), "", stored(weightKg, fat, water, muscle, valuesJson)
+            id, userId, Date(dateMs), "", stored(weightKg, fat, water, muscle, valuesJson),
+            source = "provider:$callingPackage" + (source?.let { "/$it" } ?: "")
         )
         return true
     }
@@ -114,7 +118,7 @@ class FakeDataProvider(
             val ids = incoming.mapTo(HashSet()) { it.identity }
             measurements[existing.id] = OpenScaleMeasurement.fromValues(
                 existing.id, userId, existing.date, existing.username,
-                existing.values.filterNot { it.identity in ids } + incoming
+                existing.values.filterNot { it.identity in ids } + incoming, existing.source
             )
         }
         return true

@@ -57,7 +57,8 @@ import java.util.TimeZone
  *    ones and from other integrations, so deletes only ever remove what this app wrote.
  *
  * Like Endurain, SparkyFitness keys body data by calendar day, so several openScale measurements on
- * the same day collapse to the last one written.
+ * the same day collapse to one: the service always writes the latest of the day (see
+ * [com.health.openscale.sync.core.service.ServiceInterface.dayValue]).
  *
  * @param serverOrigin bare origin the user entered (e.g. https://sparky.example.com); the
  *  `/api/measurements/` prefix is appended here.
@@ -178,7 +179,7 @@ class SparkyFitnessSync(
      *
      * SparkyFitness keeps one value per day, so deleting one of several openScale measurements of
      * a day would otherwise empty the whole day. When openScale still has a measurement on that day
-     * ([remaining], see [latestOnSameDay]), the day is rewritten from it right after clearing, under
+     * ([remaining]), the day is rewritten from it right after clearing, under
      * the same lock. Clearing first keeps columns the remaining measurement does not have from
      * surviving with the deleted measurement's values.
      */
@@ -335,20 +336,6 @@ class SparkyFitnessSync(
     companion object {
         /** `source` of every custom entry we write; deletes are scoped to it. */
         const val SOURCE = "openScale"
-
-        /**
-         * The measurement SparkyFitness should keep for [date]'s calendar day after the one at
-         * [date] was deleted in openScale: the latest other measurement of that day with a usable
-         * weight, or null if there is none. A measurement at exactly [date] is skipped in case
-         * openScale still lists the deleted one.
-         */
-        fun latestOnSameDay(measurements: List<OpenScaleMeasurement>, date: Date): OpenScaleMeasurement? {
-            val day = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = TimeZone.getDefault() }
-            val target = day.format(date)
-            return measurements
-                .filter { it.date.time != date.time && it.hasValidWeight() && day.format(it.date) == target }
-                .maxByOrNull { it.date.time }
-        }
 
         // Process-wide, not per instance: connect() builds a new instance, and an op still running
         // on the old one must not overlap with the first op on the new one.

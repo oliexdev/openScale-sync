@@ -33,6 +33,7 @@ import retrofit2.http.Header
 import retrofit2.http.POST
 import retrofit2.http.Path
 import retrofit2.http.Query
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -201,15 +202,20 @@ class EndurainSync(
         SyncResult.Failure(SyncResult.ErrorType.UNKNOWN_ERROR, null, e)
     }
 
-    suspend fun delete(date: Date): SyncResult<Unit> = try {
+    /**
+     * Remove the record of [date]'s day. When openScale still has a measurement that day
+     * ([remaining]), the day is written from it again afterwards, so it keeps a value; deleting
+     * first keeps values the remaining measurement does not have from surviving.
+     */
+    suspend fun delete(date: Date, remaining: OpenScaleMeasurement? = null): SyncResult<Unit> = try {
         val id = findIdByDate(dateOnly.format(date))
-        if (id == null) {
-            // Already absent → deletion is a no-op success (keeps reconcile idempotent).
-            SyncResult.Success(Unit)
-        } else {
-            val resp = withAuthRetry { api.deleteWeight(id) }
-            if (resp.isSuccessful) SyncResult.Success(Unit)
-            else SyncResult.Failure(SyncResult.ErrorType.API_ERROR, "endurain delete error HTTP ${resp.code()}")
+        // Already absent → deletion is a no-op success (keeps reconcile idempotent).
+        val deleted = if (id == null) null else withAuthRetry { api.deleteWeight(id) }
+        when {
+            deleted != null && !deleted.isSuccessful ->
+                SyncResult.Failure(SyncResult.ErrorType.API_ERROR, "endurain delete error HTTP ${deleted.code()}")
+            remaining != null -> upsert(remaining)
+            else -> SyncResult.Success(Unit)
         }
     } catch (e: Exception) {
         SyncResult.Failure(SyncResult.ErrorType.UNKNOWN_ERROR, null, e)
@@ -242,12 +248,16 @@ class EndurainSync(
         }
     }
 
-    /** Resolve a record id by its calendar date by paging the list (Endurain has no date query). */
+    /**
+     * Resolve a record id by its calendar date by paging the list (Endurain has no date query).
+     * Null means the server has no record that day; a failed lookup throws instead, since taking it
+     * for "no record" would report a delete as done that never happened.
+     */
     private suspend fun findIdByDate(dateStr: String): Int? {
         var page = 1
         while (page <= CLEAR_MAX_PAGES) {
             val resp = withAuthRetry { api.getWeight(page, PAGE_SIZE) }
-            if (!resp.isSuccessful) return null
+            if (!resp.isSuccessful) throw IOException("endurain weight list error HTTP ${resp.code()}")
             val records = resp.body()?.records.orEmpty()
             records.firstOrNull { it.date == dateStr }?.let { return it.id }
             if (records.size < PAGE_SIZE) return null

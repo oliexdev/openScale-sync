@@ -261,6 +261,8 @@ class SyncService : Service() {
                     "clear" -> {
                         val userId = intent?.getIntExtra("userId", -1) ?: -1
                         Timber.d("SyncService clear command received for userId=%d", userId)
+                        // Also where nothing is exported: the import is what this is about.
+                        syncService.forgetImports(userId)
 
                         if (!syncService.shouldSync(userId)) {
                             Timber.w("%s: clear userId=%d not synced -> skipping", name, userId)

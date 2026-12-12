@@ -62,7 +62,10 @@ import com.health.openscale.sync.gui.components.SyncActionButtons
 import com.health.openscale.sync.gui.components.SyncErrorBanner
 import timber.log.Timber
 import java.time.Instant
+import java.text.SimpleDateFormat
 import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.cancellation.CancellationException
 
@@ -553,15 +556,17 @@ abstract class ServiceInterface (
      */
     protected open suspend fun onReconciled(current: List<OpenScaleMeasurement>, changedUserIds: Set<Int>) {}
 
-    // --- Inbound origin (no unchanged write-back to the source, issue #51) -----------------
+    // --- Inbound origin (issue #51) -------------------------------------------------------
     // Per-backend fingerprint of each measurement runInbound took FROM this backend, keyed
-    // "userId:timeMs", kept only where [exportsUnchangedImports] is false. While a measurement still
-    // matches its fingerprint it is the source's and is not exported back — on Health Connect it
+    // "userId:timeMs". It tells runInbound what the user did with an import since: edited (no
+    // longer matches) or deleted (gone from openScale), and either is never undone by the source
+    // sending the reading again. Where [exportsUnchangedImports] is false, a measurement still
+    // matching its fingerprint is also the source's and is not exported back — on Health Connect it
     // would only sit as a record of ours next to the original app's, which Google's write guidance
-    // forbids. Once the user edits it in openScale it no longer matches: that is new data of the
-    // user's, and it goes out as ours (Health Connect's source priority then decides which record
-    // wins). One preference entry per measurement rather than one JSON blob: reconcile asks for
-    // every measurement, and every instance in the process sees the same preferences at once.
+    // forbids; once edited it is the user's data and goes out as ours (Health Connect's source
+    // priority then decides which record wins). One preference entry per measurement rather than
+    // one JSON blob: reconcile asks for every measurement, and every instance in the process sees
+    // the same preferences at once.
     private val originPrefs by lazy {
         context.getSharedPreferences("inbound_origin_${viewModel().getName()}", Context.MODE_PRIVATE)
     }
@@ -577,11 +582,29 @@ abstract class ServiceInterface (
             .map { "${it.identity}=${it.value}=${it.text}" }
             .sorted().hashCode().toLong()
 
+    /**
+     * openScale cleared [userId]'s measurements: a reset, not one deletion per measurement, so the
+     * next import brings in everything this backend has again.
+     */
+    fun forgetImports(userId: Int) = originPrefs.edit {
+        originPrefs.all.keys.filter { it.startsWith("$userId:") }.forEach { remove(it) }
+    }
+
+    /** Imported from this backend and changed by the user since. */
+    private fun isEditedImport(m: OpenScaleMeasurement): Boolean {
+        val key = originKey(m.userId, m.date.time)
+        return originPrefs.contains(key) && originPrefs.getLong(key, 0L) != fingerprint(m)
+    }
+
     /** Imported from this backend and still unchanged since — the source's, not ours to send. */
     private fun isImported(m: OpenScaleMeasurement): Boolean {
         if (exportsUnchangedImports) return false
         val key = originKey(m.userId, m.date.time)
-        return originPrefs.contains(key) && originPrefs.getLong(key, 0L) == fingerprint(m)
+        if (originPrefs.contains(key)) return originPrefs.getLong(key, 0L) == fingerprint(m)
+        // No fingerprint (this app reinstalled or its data cleared): openScale still records that
+        // this backend imported it. Whether the user edited it since can no longer be told, so it
+        // stays home rather than land as a copy next to the source's record.
+        return m.source == "provider:${context.packageName}/${viewModel().getName()}"
     }
 
     // --- Inbound (Phase 4: external source → openScale) ---------------------------------
@@ -599,7 +622,9 @@ abstract class ServiceInterface (
      * fill in what is missing there (a plain insert could not — openScale's provider ignores a
      * duplicate (userId,timestamp), so a value the source learned later, or a metric openScale never
      * had, was silently dropped). openScale stays master in the sense that its own measurements are
-     * never removed and untouched values keep their content.
+     * never removed and untouched values keep their content. An import the user has edited or
+     * deleted since is left alone (see [isEditedImport]), and so is a reading of a measurement this
+     * app exported and the user deleted, whose delete has not reached the backend yet.
      *
      * The counts are verified, not assumed: the provider's insert reports nothing back (null Uri on
      * success and on conflict alike), so [InboundStats.imported] is confirmed by re-reading the
@@ -635,38 +660,50 @@ abstract class ServiceInterface (
     /** The openScale side of [runInbound]: write [items] and verify what actually landed. */
     private fun writeInbound(userId: Int, items: List<InboundMeasurement>): SyncResult<InboundStats> {
         // One read per affected user, reused for every reading of that user.
-        val known = HashMap<Int, Set<Long>>()
-        fun timestampsOf(target: Int): Set<Long> = known.getOrPut(target) {
+        val known = HashMap<Int, Map<Long, OpenScaleMeasurement>>()
+        fun measurementsOf(target: Int): Map<Long, OpenScaleMeasurement> = known.getOrPut(target) {
             openScaleDataService.getMeasurements(OpenScaleUser(target, ""))
-                .mapTo(HashSet()) { it.date.time }
+                .associateBy { it.date.time }
         }
+
+        // Our own exports, by user and second: a reading there that openScale no longer has is a
+        // measurement deleted here whose delete has not reached this backend yet, not a new one.
+        val exportedSeconds = ledgerSnapshot().values.groupBy({ it.userId }, { it.dateMs / 1000 })
+            .mapValues { it.value.toHashSet() }
 
         var updated = 0
         val attempted = HashMap<Int, MutableList<Long>>()
+        val leftAlone = HashSet<String>()
         for (m in items) {
             val target = m.userId ?: userId
-            if (m.timeMs in timestampsOf(target)) {
-                if (openScaleDataService.updateMeasurement(
+            val key = originKey(target, m.timeMs)
+            val existing = measurementsOf(target)[m.timeMs]
+            when {
+                // The source sends its reading again on every run; it must not undo what the user
+                // did with it here: an edit, or deleting it.
+                existing != null && isEditedImport(existing) -> leftAlone += key
+                existing == null && originPrefs.contains(key) -> leftAlone += key
+                existing == null && m.timeMs / 1000 in exportedSeconds[target].orEmpty() -> leftAlone += key
+                existing != null -> if (openScaleDataService.updateMeasurement(
                         target, m.timeMs, m.weightKg, m.fatPct, m.waterPct, m.musclePct, m.valuesJson)
                 ) updated++
-            } else {
-                if (openScaleDataService.insertMeasurement(
+                else -> if (openScaleDataService.insertMeasurement(
                         target, m.timeMs, m.weightKg, m.fatPct, m.waterPct, m.musclePct, m.valuesJson,
                         source = viewModel().getName())
                 ) attempted.getOrPut(target) { mutableListOf() } += m.timeMs
             }
         }
 
-        // Confirm the inserts against openScale instead of trusting "the call did not throw" —
-        // and, where unchanged imports stay home, fingerprint what openScale now holds for them.
+        // Confirm the inserts against openScale instead of trusting "the call did not throw", and
+        // fingerprint what openScale now holds for every reading taken from this backend.
         var imported = 0
-        val readBack = if (exportsUnchangedImports) attempted.keys else items.mapTo(HashSet()) { it.userId ?: userId }
-        for (target in readBack) {
+        for (target in items.mapTo(HashSet()) { it.userId ?: userId }) {
             val now = openScaleDataService.getMeasurements(OpenScaleUser(target, "")).associateBy { it.date.time }
             imported += attempted[target].orEmpty().count { it in now }
-            if (!exportsUnchangedImports) originPrefs.edit {
+            originPrefs.edit {
                 items.filter { (it.userId ?: userId) == target }.forEach { r ->
-                    now[r.timeMs]?.let { putLong(originKey(target, r.timeMs), fingerprint(it)) }
+                    val key = originKey(target, r.timeMs)
+                    if (key !in leftAlone) now[r.timeMs]?.let { putLong(key, fingerprint(it)) }
                 }
             }
         }
@@ -707,6 +744,40 @@ abstract class ServiceInterface (
                 if (r.errorType == SyncResult.ErrorType.INVALID_DATA) skipped += m else failure = r
         }
         return BulkResult(succeeded, failure, skipped)
+    }
+
+    // --- Destinations with one value per calendar day (Endurain, SparkyFitness) ----------------
+    // Several openScale measurements of a day collapse into one there, and it has to be the latest:
+    // writing whichever was changed last would let an edit of the morning weigh-in replace the
+    // evening one, and deleting one would empty the day although another is left.
+
+    /** openScale's measurements of [userId], or null if openScale cannot be read. */
+    private suspend fun measurementsOrNull(userId: Int): List<OpenScaleMeasurement>? =
+        runCatching { withContext(Dispatchers.IO) { openScaleDataService.getMeasurements(OpenScaleUser(userId, "")) } }
+            .onFailure { Timber.w(it, "%s: cannot read openScale for the day's measurements", viewModel().getName()) }
+            .getOrNull()
+
+    /** What [m]'s day shows once [m] is written: [m], unless [all] has a later measurement that day. */
+    private fun dayValue(m: OpenScaleMeasurement, all: List<OpenScaleMeasurement>?): OpenScaleMeasurement =
+        latestOnSameDay(all.orEmpty().filter { it.id != m.id }, m.date)
+            ?.takeIf { it.date.time > m.date.time } ?: m
+
+    /** [dayValue] against what openScale holds now; [m] as it is if openScale cannot be read. */
+    protected suspend fun dayValue(m: OpenScaleMeasurement): OpenScaleMeasurement =
+        dayValue(m, measurementsOrNull(m.userId))
+
+    /** What [date]'s day shows once the measurement at [date] is deleted: null for nothing left, or
+     *  if openScale cannot be read. */
+    protected suspend fun remainingOnDay(userId: Int, date: Date): OpenScaleMeasurement? =
+        measurementsOrNull(userId)?.let { latestOnSameDay(it, date) }
+
+    /** [loopBulk] writing each measurement's [dayValue], with openScale read once per user. */
+    protected suspend fun loopBulkByDay(
+        measurements: List<OpenScaleMeasurement>,
+        op: suspend (OpenScaleMeasurement) -> SyncResult<Unit>
+    ): BulkResult {
+        val all = measurements.map { it.userId }.distinct().associateWith { measurementsOrNull(it) }
+        return loopBulk(measurements) { op(dayValue(it, all[it.userId])) }
     }
 
     // Lifecycle: connect to the backend, then replay any backlog queued by a previous run.
@@ -1090,6 +1161,19 @@ abstract class ServiceInterface (
     }
 
     companion object {
+        /**
+         * The latest measurement of [date]'s calendar day in [measurements] with a usable weight,
+         * other than one at exactly [date] — which openScale may still list right after deleting it
+         * — or null if there is none.
+         */
+        fun latestOnSameDay(measurements: List<OpenScaleMeasurement>, date: Date): OpenScaleMeasurement? {
+            val day = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { timeZone = TimeZone.getDefault() }
+            val target = day.format(date)
+            return measurements
+                .filter { it.date.time != date.time && it.hasValidWeight() && day.format(it.date) == target }
+                .maxByOrNull { it.date.time }
+        }
+
         /** Cap on the outstanding set; past it reconcile() is the healing path (see [dirtyMark]). */
         private const val RETRY_MAX_SIZE = 500
         /** Consecutive failures that make a drain give up on this pass — the backend is down. */

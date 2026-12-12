@@ -194,12 +194,14 @@ open class OpenScaleDataProvider(
                 var id: Int? = null
                 var dateTime: Date? = null
                 var valuesJson: String? = null
+                var source: String? = null
 
                 for (i in 0 until record.columnCount) {
                     when (record.getColumnName(i)) {
                         "_ID"      -> id = record.getInt(i)
                         "datetime" -> dateTime = Date(record.getLong(i))
                         "values_json" -> valuesJson = record.getString(i)
+                        "source" -> source = record.getString(i)
                     }
                 }
 
@@ -207,7 +209,7 @@ open class OpenScaleDataProvider(
                     // weight/fat/water/muscle are derived from the generic value set (single source).
                     measurements.add(
                         OpenScaleMeasurement.fromValues(
-                            id, openScaleUser.id, dateTime, openScaleUser.username, OpenScaleMeasurementValue.parseList(valuesJson)
+                            id, openScaleUser.id, dateTime, openScaleUser.username, OpenScaleMeasurementValue.parseList(valuesJson), source
                         )
                     )
                 } else {

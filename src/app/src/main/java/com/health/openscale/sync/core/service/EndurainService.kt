@@ -134,15 +134,23 @@ class EndurainService(
         else SyncResult.Failure(SyncResult.ErrorType.PERMISSION_DENIED)
     }
 
-    // POST is upsert-by-date on Endurain, so insert and update are the same wire call.
+    // POST is upsert-by-date on Endurain, so insert and update are the same wire call, and what
+    // they write is the day's latest measurement (see [dayValue]).
     override suspend fun insert(measurement: OpenScaleMeasurement): SyncResult<Unit> =
-        withSync { it.upsert(measurement) }
+        withSync { it.upsert(dayValue(measurement)) }
 
     override suspend fun update(measurement: OpenScaleMeasurement): SyncResult<Unit> =
-        withSync { it.upsert(measurement) }
+        withSync { it.upsert(dayValue(measurement)) }
 
+    override suspend fun insertAll(measurements: List<OpenScaleMeasurement>): BulkResult =
+        loopBulkByDay(measurements) { m -> withSync { it.upsert(m) } }
+
+    override suspend fun updateAll(measurements: List<OpenScaleMeasurement>): BulkResult =
+        loopBulkByDay(measurements) { m -> withSync { it.upsert(m) } }
+
+    // Deleting one of several measurements of a day rewrites the day instead of emptying it.
     override suspend fun delete(userId: Int, date: Date): SyncResult<Unit> =
-        withSync { it.delete(date) }
+        withSync { it.delete(date, remainingOnDay(userId, date)) }
 
     override suspend fun clear(userId: Int): SyncResult<Unit> =
         withSync { it.clear() }

@@ -95,7 +95,11 @@ data class OpenScaleMeasurement(
     val username: String = "",
     // Generic, self-describing value set (all types incl. custom) — the single source of truth.
     // weight/fat/water/muscle above are convenience fields derived from it (see [fromValues]).
-    val values: List<OpenScaleMeasurementValue> = emptyList()
+    val values: List<OpenScaleMeasurementValue> = emptyList(),
+    // Where openScale got it from, as it encodes it (e.g. `provider:<package>/<backend>`); null
+    // before openScale's provider API v4. Transient: MQTT publishes this class as JSON, and the
+    // origin is for import bookkeeping, not part of what goes out.
+    @Transient val source: String? = null
 ) {
 
     /** [fromValues] defaults a missing `builtin.weight` to `0f`, and every backend anchors its
@@ -112,7 +116,7 @@ data class OpenScaleMeasurement(
          */
         fun fromValues(
             id: Int, userId: Int, date: Date, username: String,
-            values: List<OpenScaleMeasurementValue>
+            values: List<OpenScaleMeasurementValue>, source: String? = null
         ): OpenScaleMeasurement {
             val weight = values.firstOrNull { it.isBuiltin("WEIGHT") }?.value ?: 0f
             fun pct(key: String): Float? {
@@ -121,7 +125,7 @@ data class OpenScaleMeasurement(
                 return if (v.unit == "%") value else if (weight > 0f) value / weight * 100f else null
             }
             return OpenScaleMeasurement(
-                id, userId, date, weight, pct("BODY_FAT"), pct("WATER"), pct("MUSCLE"), pct("LBM"), pct("BONE"),username, values
+                id, userId, date, weight, pct("BODY_FAT"), pct("WATER"), pct("MUSCLE"), pct("LBM"), pct("BONE"), username, values, source
             )
         }
 

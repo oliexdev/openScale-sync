@@ -505,6 +505,46 @@ class ServiceInterfaceTest {
     }
 
     @Test
+    fun editedImport_isNotOverwrittenByTheNextImport() = runTest {
+        val b = inboundBackend()
+        b.inboundReadings += InboundMeasurement(timeMs = 5000, weightKg = 81f, fatPct = 20f)
+        b.runInbound(1)
+        val imported = openScale.measurements.values.single()
+        val edited = OpenScaleMeasurement.fromValues(imported.id, 1, imported.date, "",
+            imported.values.map { if (it.isBuiltin("WEIGHT")) it.copy(value = 79f) else it }, imported.source)
+        openScale.put(edited)
+
+        b.runInbound(1)   // the source still sends 81
+        b.reconcile(openScale.measurements.values.toList())
+
+        assertEquals(79f, openScale.measurements.values.single().weight)
+        assertEquals(79f, b.written.single().weight)
+    }
+
+    @Test
+    fun imported_staysHome_whenItsFingerprintIsLost() = runTest {
+        val b = inboundBackend()
+        b.inboundReadings += InboundMeasurement(timeMs = 5000, weightKg = 81f, fatPct = 20f)
+        b.runInbound(1)
+        // This app reinstalled or its data cleared: only openScale's source still tells.
+        ctx.getSharedPreferences("inbound_origin_Fake", Context.MODE_PRIVATE).edit().clear().commit()
+
+        b.reconcile(openScale.measurements.values.toList(), force = true)
+
+        assertEquals(emptyList<OpenScaleMeasurement>(), b.written)
+    }
+
+    @Test
+    fun anotherBackendsImport_stillGoesOut_whenItsFingerprintIsLost() = runTest {
+        val b = inboundBackend()
+        openScale.insertMeasurement(1, 5000, 81f, source = "Other")
+
+        b.reconcile(openScale.measurements.values.toList())
+
+        assertEquals(81f, b.written.single().weight)
+    }
+
+    @Test
     fun aRecalculatedDerivedValue_isNoEdit() = runTest {
         val b = inboundBackend()
         b.inboundReadings += InboundMeasurement(timeMs = 5000, weightKg = 81f)
