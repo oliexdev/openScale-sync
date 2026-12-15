@@ -144,6 +144,7 @@
     <string name="endurain_refresh_expires">Session expires: %1$s</string>
     <string name="endurain_not_logged_in">Not logged in — please log in</string>
     <string name="endurain_session_expired">Session expired — please log in again</string>
+    <string name="endurain_password_change_required">Endurain asks for a new password. Sign in on the Endurain website once to set it, then log in here.</string>
 
     <string name="sparkyfitness_successful_connected_text">Successfully connected to SparkyFitness</string>
     <string name="sparkyfitness_not_configured">Please enter the server URL and an API key</string>
