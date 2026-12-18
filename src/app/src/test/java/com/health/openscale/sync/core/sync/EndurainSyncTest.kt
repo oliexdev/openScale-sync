@@ -222,6 +222,24 @@ class EndurainSyncTest {
     }
 
     @Test
+    fun answerWithoutNextStep_isReportedAsServerTooOld() = runTest {
+        // What Endurain answered before the PKCE sign-in: a bare session, or an MFA request.
+        val answers = listOf(
+            200 to """{"session_id":"$SESSION","access_token":"a1","refresh_token":"r1","expires_in":900}""",
+            202 to """{"mfa_required":true,"username":"alice","message":"MFA verification required"}"""
+        )
+        for (answer in answers) {
+            val store = MemoryTokenStore()
+
+            val result = EndurainSync(ORIGIN, store, FakeServer("POST /api/v1/auth/login" to answer))
+                .login("alice", "secret")
+
+            assertEquals(EndurainSync.LoginResult.ServerTooOld, result)
+            assertNull(store.access)
+        }
+    }
+
+    @Test
     fun refresh_sendsRefreshTokenInBody() = runTest {
         val server = FakeServer("POST /api/v1/auth/refresh" to (200 to tokens("a2", "r2")))
         val store = MemoryTokenStore(refresh = "r1")

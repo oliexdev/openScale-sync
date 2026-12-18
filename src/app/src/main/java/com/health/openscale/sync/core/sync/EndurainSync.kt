@@ -132,6 +132,8 @@ class EndurainSync(
         data class MfaRequired(val mfaChallenge: String, val codeVerifier: String) : LoginResult()
         /** An administrator set the password; Endurain wants a new one before it opens a session. */
         object PasswordChangeRequired : LoginResult()
+        /** The answer names no `next_step`: an Endurain from before the PKCE sign-in, which is not supported. */
+        object ServerTooOld : LoginResult()
         /** [signInAgain]: the sign-in in progress is over (e.g. its MFA challenge expired); start anew. */
         data class Failure(val message: String, val signInAgain: Boolean = false) : LoginResult()
     }
@@ -175,6 +177,7 @@ class EndurainSync(
             "mfa" -> body.mfa_challenge?.let { LoginResult.MfaRequired(it, codeVerifier) }
                 ?: LoginResult.Failure("no MFA challenge returned")
             "password_change" -> LoginResult.PasswordChangeRequired
+            null -> LoginResult.ServerTooOld
             else -> LoginResult.Failure("unexpected sign-in step: ${body.next_step}")
         }
     }

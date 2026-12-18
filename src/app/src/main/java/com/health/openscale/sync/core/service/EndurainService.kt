@@ -281,6 +281,10 @@ class EndurainService(
                                         pendingMfa = null
                                         setErrorMessage(context.getString(R.string.endurain_password_change_required))
                                     }
+                                    is EndurainSync.LoginResult.ServerTooOld -> {
+                                        pendingMfa = null
+                                        setErrorMessage(context.getString(R.string.endurain_server_too_old))
+                                    }
                                     is EndurainSync.LoginResult.Failure -> {
                                         // A wrong code can be retried; an expired or used-up challenge cannot.
                                         if (r.signInAgain) pendingMfa = null
@@ -316,6 +320,8 @@ class EndurainService(
                                     }
                                     is EndurainSync.LoginResult.PasswordChangeRequired ->
                                         setErrorMessage(context.getString(R.string.endurain_password_change_required))
+                                    is EndurainSync.LoginResult.ServerTooOld ->
+                                        setErrorMessage(context.getString(R.string.endurain_server_too_old))
                                     is EndurainSync.LoginResult.Failure ->
                                         setErrorMessage(context.getString(R.string.endurain_login_failed) + " (" + r.message + ")")
                                 }
