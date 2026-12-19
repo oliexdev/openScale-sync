@@ -145,6 +145,8 @@
     <string name="endurain_refresh_expires">Sitzung läuft ab: %1$s</string>
     <string name="endurain_not_logged_in">Nicht angemeldet — bitte anmelden</string>
     <string name="endurain_session_expired">Sitzung abgelaufen — bitte erneut anmelden</string>
+    <string name="endurain_password_change_required">Endurain verlangt ein neues Passwort. Melde dich einmal auf der Endurain-Website an, um es zu setzen, und dann hier.</string>
+    <string name="endurain_server_too_old">Dein Endurain-Server ist zu alt. Bitte aktualisiere ihn auf v0.21.2 oder neuer.</string>
 
     <string name="sparkyfitness_successful_connected_text">Erfolgreich mit SparkyFitness verbunden.</string>
     <string name="sparkyfitness_not_configured">Bitte Server-URL und API-Schlüssel eingeben</string>

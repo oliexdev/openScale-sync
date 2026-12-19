@@ -50,6 +50,7 @@ class EndurainViewModel(private val sharedPreferences: SharedPreferences) :
         private const val KEY_REFRESH = "endurain_refresh_token"
         private const val KEY_ACCESS_EXP = "endurain_access_token_expires_at"
         private const val KEY_REFRESH_EXP = "endurain_refresh_token_expires_at"
+        private const val KEY_DEVICE_ID = "endurain_device_id"
         private const val EXPIRY_SKEW_SECONDS = 30L
     }
 
@@ -114,6 +115,12 @@ class EndurainViewModel(private val sharedPreferences: SharedPreferences) :
 
     override fun isRefreshTokenExpired(): Boolean =
         (System.currentTimeMillis() / 1000) >= sharedPreferences.getLong(KEY_REFRESH_EXP, 0L)
+
+    // The device id names this phone, not a session, so a logout keeps it.
+    override fun getDeviceId(): String? = sharedPreferences.getString(KEY_DEVICE_ID, null)
+    override fun saveDeviceId(deviceId: String) {
+        sharedPreferences.edit { putString(KEY_DEVICE_ID, deviceId) }
+    }
 
     /** Logged in = we still hold a refresh token that has not yet expired. */
     fun isLoggedIn(): Boolean = getRefreshToken() != null && !isRefreshTokenExpired()

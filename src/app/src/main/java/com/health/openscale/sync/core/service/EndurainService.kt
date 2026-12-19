@@ -53,11 +53,12 @@ import java.text.DateFormat
 import java.util.Date
 
 /**
- * Export-only sync backend for Endurain (self-hosted FastAPI fitness server). Auth is OAuth2
- * username/password login → short-lived JWT access token + rotating refresh token; the tokens are
- * stored in app-private prefs (no password kept) and refreshed proactively in [connect] and
- * reactively on 401 inside [EndurainSync]. Body weight + composition is written to the `health_weight` table via
- * POST (upsert-by-date). MFA is supported; SSO/PKCE is out of scope.
+ * Export-only sync backend for Endurain (self-hosted FastAPI fitness server). Auth is a mobile
+ * username/password sign-in with PKCE → short-lived JWT access token + rotating refresh token; the
+ * tokens are stored in app-private prefs (no password kept) and refreshed proactively in [connect]
+ * and reactively on 401 inside [EndurainSync]. Body weight + composition is written to the
+ * `health_weight` table, one record per day (created, or changed when the day has one). MFA is
+ * supported; SSO is out of scope.
  */
 class EndurainService(
     private val context: Context,
@@ -225,7 +226,8 @@ class EndurainService(
 
                 var username by remember { mutableStateOf(usernameState) }
                 var password by remember { mutableStateOf("") }
-                var mfaRequired by remember { mutableStateOf(false) }
+                // The MFA step of a sign-in in progress: its challenge and PKCE verifier.
+                var pendingMfa by remember { mutableStateOf<EndurainSync.LoginResult.MfaRequired?>(null) }
                 var mfaCode by remember { mutableStateOf("") }
                 var busy by remember { mutableStateOf(false) }
 
@@ -245,7 +247,8 @@ class EndurainService(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                if (mfaRequired) {
+                val pending = pendingMfa
+                if (pending != null) {
                     OutlinedTextField(
                         enabled = enabled && !busy,
                         modifier = Modifier.fillMaxWidth(),
@@ -266,16 +269,27 @@ class EndurainService(
                             busy = true
                             activity.lifecycleScope.launch {
                                 val sync = buildSync()
-                                when (val r = sync.verifyMfa(username, mfaCode)) {
+                                when (val r = sync.verifyMfa(pending, mfaCode)) {
                                     is EndurainSync.LoginResult.Success -> {
                                         viewModel.setEndurainUsername(username)
-                                        mfaRequired = false
+                                        pendingMfa = null
                                         connect()
                                         showMessage(context.getString(R.string.endurain_login_success))
                                     }
-                                    is EndurainSync.LoginResult.MfaRequired -> { /* stay on MFA step */ }
-                                    is EndurainSync.LoginResult.Failure ->
+                                    is EndurainSync.LoginResult.MfaRequired -> pendingMfa = r
+                                    is EndurainSync.LoginResult.PasswordChangeRequired -> {
+                                        pendingMfa = null
+                                        setErrorMessage(context.getString(R.string.endurain_password_change_required))
+                                    }
+                                    is EndurainSync.LoginResult.ServerTooOld -> {
+                                        pendingMfa = null
+                                        setErrorMessage(context.getString(R.string.endurain_server_too_old))
+                                    }
+                                    is EndurainSync.LoginResult.Failure -> {
+                                        // A wrong code can be retried; an expired or used-up challenge cannot.
+                                        if (r.signInAgain) pendingMfa = null
                                         setErrorMessage(context.getString(R.string.endurain_login_failed) + " (" + r.message + ")")
+                                    }
                                 }
                                 busy = false
                             }
@@ -301,8 +315,13 @@ class EndurainService(
                                     }
                                     is EndurainSync.LoginResult.MfaRequired -> {
                                         viewModel.setEndurainUsername(username)
-                                        mfaRequired = true
+                                        mfaCode = ""
+                                        pendingMfa = r
                                     }
+                                    is EndurainSync.LoginResult.PasswordChangeRequired ->
+                                        setErrorMessage(context.getString(R.string.endurain_password_change_required))
+                                    is EndurainSync.LoginResult.ServerTooOld ->
+                                        setErrorMessage(context.getString(R.string.endurain_server_too_old))
                                     is EndurainSync.LoginResult.Failure ->
                                         setErrorMessage(context.getString(R.string.endurain_login_failed) + " (" + r.message + ")")
                                 }

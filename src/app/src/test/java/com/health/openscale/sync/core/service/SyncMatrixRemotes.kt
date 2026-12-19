@@ -53,6 +53,7 @@ import com.hivemq.client.mqtt.mqtt5.Mqtt5BlockingClient
 import com.hivemq.client.mqtt.mqtt5.message.publish.Mqtt5Publish
 import com.hivemq.client.mqtt.mqtt5.message.subscribe.Mqtt5SubscribeBuilder
 import com.hivemq.client.mqtt.mqtt5.message.unsubscribe.Mqtt5UnsubscribeBuilder
+import com.sun.net.httpserver.Headers
 import com.sun.net.httpserver.HttpServer
 import java.io.IOException
 import java.lang.reflect.Method
@@ -107,7 +108,7 @@ abstract class HttpRemote : Remote() {
                 URLDecoder.decode(it.substringBefore('='), "UTF-8") to URLDecoder.decode(it.substringAfter('='), "UTF-8")
             }
             val (code, response) = if (offline) 503 to "offline" else synchronized(this) {
-                runCatching { handle(ex.requestMethod, ex.requestURI.path, query, body) }
+                runCatching { handle(ex.requestMethod, ex.requestURI.path, query, body, ex.requestHeaders) }
                     .getOrElse { 500 to "${it.message}" }
             }
             ex.responseHeaders.add("Content-Type", "application/json")
@@ -124,6 +125,11 @@ abstract class HttpRemote : Remote() {
     }
 
     protected abstract fun handle(method: String, path: String, query: Map<String, String>, body: String): Pair<Int, String>
+
+    /** [handle] for a remote that reads request headers too. */
+    protected open fun handle(
+        method: String, path: String, query: Map<String, String>, body: String, headers: Headers
+    ): Pair<Int, String> = handle(method, path, query, body)
 
     protected fun json(body: String): JsonObject = JsonParser.parseString(body).asJsonObject
 
@@ -250,38 +256,74 @@ class WebhookRemote : HttpRemote() {
     override fun wipe() = synchronized(this) { events.clear() }
 }
 
-/** Endurain: one weight record per calendar day, POST upserts by date, DELETE by record id. */
+/**
+ * Endurain: one weight record per calendar day under a UUID id. POST only creates (a taken date is
+ * 409); PATCH and DELETE name the record by id and must carry its version as `If-Match`.
+ */
 class EndurainRemote : HttpRemote() {
     override val byDay = true
-    private val records = sortedMapOf<Int, Pair<String, Float>>()
-    private var nextId = 1
+    private class Record(val date: String, var weight: Float, var version: Int = 1)
+    private val records = linkedMapOf<String, Record>()
 
-    override fun handle(method: String, path: String, query: Map<String, String>, body: String): Pair<Int, String> {
+    override fun handle(method: String, path: String, query: Map<String, String>, body: String): Pair<Int, String> =
+        error("Endurain reads headers")
+
+    override fun handle(
+        method: String, path: String, query: Map<String, String>, body: String, headers: Headers
+    ): Pair<Int, String> {
         val p = path.removePrefix("/api/v1/")
+        val id = p.removePrefix("health/weight/")
+        val record = records[id]
+        // A write to a record needs its version: 428 without If-Match, 412 for another one.
+        val failedPrecondition = record?.let {
+            when (headers.getFirst("If-Match")) {
+                null -> 428
+                "\"${it.version}\"" -> null
+                else -> 412
+            }
+        }
         return when {
             p == "health/weight" && method == "GET" -> {
-                val size = query["num_records"]?.toInt() ?: records.size
+                val size = query["num_records"]?.toInt() ?: 25
                 val page = query["page_number"]?.toInt() ?: 1
-                val slice = records.entries.drop((page - 1) * size).take(size)
+                val matching = records.entries.filter { (_, r) ->
+                    query["start_date"]?.let { r.date >= it } != false && query["end_date"]?.let { r.date <= it } != false
+                }
+                val slice = matching.drop((page - 1) * size).take(size)
                 200 to gson.toJson(mapOf(
-                    "total" to records.size,
-                    "records" to slice.map { mapOf("id" to it.key, "date" to it.value.first) }
+                    "total" to matching.size, "page" to page, "num_records" to size,
+                    "items" to slice.map { (key, r) -> mapOf("id" to key, "date" to r.date, "version" to r.version) }
                 ))
             }
             p == "health/weight" && method == "POST" -> {
                 val o = json(body)
                 val date = o["date"].asString
-                val id = records.entries.firstOrNull { it.value.first == date }?.key ?: nextId++
-                records[id] = date to o["weight"].asFloat
-                200 to gson.toJson(mapOf("id" to id, "date" to date))
+                if (records.values.any { it.date == date }) 409 to """{"detail":"date taken"}"""
+                else {
+                    val newId = UUID.randomUUID().toString()
+                    records[newId] = Record(date, o["weight_kg"].asFloat)
+                    201 to gson.toJson(mapOf("id" to newId, "date" to date, "version" to 1))
+                }
             }
-            p.startsWith("health/weight/") && method == "DELETE" ->
-                if (records.remove(p.removePrefix("health/weight/").toInt()) != null) 200 to "{}" else 404 to "{}"
+            p.startsWith("health/weight/") && method == "PATCH" -> when {
+                record == null -> 404 to "{}"
+                failedPrecondition != null -> failedPrecondition to "{}"
+                else -> {
+                    json(body)["weight_kg"]?.takeUnless { it.isJsonNull }?.let { record.weight = it.asFloat }
+                    record.version++
+                    200 to gson.toJson(mapOf("id" to id, "date" to record.date, "version" to record.version))
+                }
+            }
+            p.startsWith("health/weight/") && method == "DELETE" -> when {
+                record == null -> 404 to "{}"
+                failedPrecondition != null -> failedPrecondition to "{}"
+                else -> { records.remove(id); 204 to "" }
+            }
             else -> 404 to "{}"
         }
     }
 
-    override fun ours(user: Int) = synchronized(this) { records.values.associate { it.first to it.second } }
+    override fun ours(user: Int) = synchronized(this) { records.values.associate { it.date to it.weight } }
 
     override fun wipe() = synchronized(this) { records.clear() }
 }
